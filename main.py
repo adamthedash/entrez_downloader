@@ -1,16 +1,25 @@
 import csv
 import time
+from _io import StringIO
 from functools import partial
 from itertools import islice
 from pathlib import Path
 from typing import Iterator, Optional
+from urllib.error import HTTPError
+from urllib.request import Request, urlopen
 
 from Bio import Entrez, SeqIO
 from Bio.SeqRecord import SeqRecord
 from tqdm import tqdm
 
+
+def _urlopen(request: Request, *args, **kwargs):
+    print(request.method, request.full_url, request.headers, request.data)
+    return urlopen(request, *args, **kwargs)
+
+
 # Explicitly set timeout to prevent hanging
-Entrez.urlopen = partial(Entrez.urlopen, timeout=5)
+Entrez.urlopen = partial(Entrez.urlopen, timeout=30)
 
 
 def iter_ids(search_term: str, start_index: int = 0) -> Iterator[str]:
@@ -18,9 +27,7 @@ def iter_ids(search_term: str, start_index: int = 0) -> Iterator[str]:
     total_records: Optional[int] = None
 
     while total_records is None or start_index < total_records:
-        with Entrez.esearch(
-            "protein", term=search_term, retstart=start_index
-        ) as handle:
+        with Entrez.esearch("ipg", term=search_term, retstart=start_index) as handle:
             resp = Entrez.read(handle)
 
         yield from resp["IdList"]
@@ -33,12 +40,26 @@ def iter_records(ids: Iterator[str], batch_size: int = 199) -> Iterator[SeqRecor
     """Download FASTA records for the given IDs."""
 
     while len(batch_ids := list(islice(ids, batch_size))) == batch_size:
-        with Entrez.efetch(
-            "protein", id=batch_ids, rettype="fasta", retmode="text"
-        ) as handle:
-            records = list(SeqIO.parse(handle, format="fasta"))
+        try:
+            with Entrez.efetch(
+                "ipg",
+                id=batch_ids,
+                rettype="fasta",
+                retmode="text",
+            ) as handle:
+                handle = StringIO(handle.read().decode())
 
-        yield from records
+            yield from SeqIO.parse(handle, format="fasta")
+
+        except HTTPError as e:
+            if e.status == 500:
+                # One or more of these IDs is too big, re-try with smaller batches
+                if len(batch_ids) > 1:
+                    yield from iter_records(iter(batch_ids), int(batch_size // 2))
+                else:
+                    print(f"Failed to fetch: {batch_ids}")
+            else:
+                raise
 
 
 def download_records(
@@ -88,7 +109,9 @@ def main():
 
     Entrez.email = os.environ["EMAIL"]
 
-    download_records(Path("proteins.csv"), "Nematoda[Orgn]", start_index=426088)
+    download_records(
+        Path("proteins_ipg.csv"), "Nematoda[Orgn]", start_index=780677, mode="a"
+    )
 
 
 if __name__ == "__main__":
